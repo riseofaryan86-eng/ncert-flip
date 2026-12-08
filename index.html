@@ -433,21 +433,45 @@ All-in-One ₹999
     let currentUser = null;
     let isSyncingSupabase = false;
 
-    async function handleAuthClick() {
-      if (currentUser) {
-        await supabaseClient.auth.signOut();
-        currentUser = null;
-        updateAuthUI();
-        showToast("Signed out");
-        return;
-      }
-      const redirectUrl = `${window.location.origin}${window.location.pathname}`;
-      const { error } = await supabaseClient.auth.signInWithOAuth({
-        provider: "google",
-        options: { redirectTo: redirectUrl }
-      });
-      if (error) showToast("Sign-in error: " + error.message);
+function resetLocalUserState() {
+  Object.keys(localStorage).forEach((key) => {
+    if (
+      key.startsWith("ncert_flip") ||
+      key.startsWith("ncertFlip") ||
+      key.includes("mastered") ||
+      key.includes("unlock") ||
+      key.includes("state")
+    ) {
+      localStorage.removeItem(key);
     }
+  });
+
+  if (typeof state !== "undefined" && state) {
+    state.unlockedSubjects = [];
+    state.ratings = {};
+    state.pendingUnlockCodes = [];
+  }
+
+  if (typeof persistState === "function") persistState();
+  if (typeof renderDirectory === "function") renderDirectory();
+}
+
+async function handleAuthClick() {
+  if (currentUser) {
+    await supabaseClient.auth.signOut();
+    currentUser = null;
+    resetLocalUserState();
+    updateAuthUI();
+    showToast("Signed out");
+    return;
+  }
+  const redirectUrl = `${window.location.origin}${window.location.pathname}`;
+  const { error } = await supabaseClient.auth.signInWithOAuth({
+    provider: "google",
+    options: { redirectTo: redirectUrl }
+  });
+  if (error) showToast("Sign-in error: " + error.message);
+}
 
     function updateAuthUI() {
       const btn = document.getElementById("authBtn");
@@ -575,6 +599,8 @@ All-in-One ₹999
       }
       return true;
     }
+    
+   
 
     // =========================================================================
     // 1. CASHFREE PAYMENT LINKS CONFIGURATION (LANGUAGES REMOVED)
