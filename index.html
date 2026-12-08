@@ -425,12 +425,13 @@ All-in-One ₹999
     Toast
   </div>
 
-  <script>
+ <script>
     const SUPABASE_URL = "https://qzpgroyglaqmlenogepi.supabase.co";
     const SUPABASE_ANON_KEY = "sb_publishable_Z1gT3FG1aKhFZ4x-jcKvGQ_9im_-SzI";
     const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
     let currentUser = null;
+    let isSyncingSupabase = false;
 
     async function handleAuthClick() {
       if (currentUser) {
@@ -440,9 +441,10 @@ All-in-One ₹999
         showToast("Signed out");
         return;
       }
+      const redirectUrl = `${window.location.origin}${window.location.pathname}`;
       const { error } = await supabaseClient.auth.signInWithOAuth({
         provider: "google",
-        options: { redirectTo: window.location.href.split("#")[0] }
+        options: { redirectTo: redirectUrl }
       });
       if (error) showToast("Sign-in error: " + error.message);
     }
@@ -458,57 +460,73 @@ All-in-One ₹999
       }
     }
 
+    function expandPurchaseCodes(codes, targetSet) {
+      codes.forEach(code => {
+        if (!code) return;
+        if (code === "bundle") {
+          ALL_SUBJECT_IDS.forEach(id => targetSet.add(id));
+        } else if (code === "science") {
+          ["phy", "chem", "bio"].forEach(id => targetSet.add(id));
+        } else if (code === "sst") {
+          ["his", "pol", "geo", "eco"].forEach(id => targetSet.add(id));
+        } else {
+          targetSet.add(code);
+        }
+      });
+    }
+
     async function syncFromSupabase() {
-      const { data: { user } } = await supabaseClient.auth.getUser();
-      currentUser = user || null;
-      updateAuthUI();
-      if (!currentUser) return;
+      if (isSyncingSupabase) return;
+      isSyncingSupabase = true;
 
-      const { data: purchases, error: purchasesError } = await supabaseClient
-        .from("user_purchases")
-        .select("item_id")
-        .eq("user_id", currentUser.id);
+      try {
+        const { data: { user } } = await supabaseClient.auth.getUser();
+        currentUser = user || null;
+        updateAuthUI();
+        if (!currentUser) return;
 
-      if (purchasesError) {
-        console.error("Error loading purchases:", purchasesError);
-      }
-
-      if (purchases && purchases.length) {
-        const expandedCodes = new Set(state.unlockedSubjects);
-        purchases.forEach(row => {
-          const code = row.item_id;
-          if (code === "bundle") {
-            ALL_SUBJECT_IDS.forEach(id => expandedCodes.add(id));
-          } else if (code === "science") {
-            ["phy", "chem", "bio"].forEach(id => expandedCodes.add(id));
-          } else if (code === "sst") {
-            ["his", "pol", "geo", "eco"].forEach(id => expandedCodes.add(id));
-          } else if (code) {
-            expandedCodes.add(code);
+        // Flush any unlocks redeemed before Google sign-in
+        if (Array.isArray(state.pendingUnlockCodes) && state.pendingUnlockCodes.length > 0) {
+          const queued = [...state.pendingUnlockCodes];
+          const saved = await saveUnlockToSupabase(queued, 0, "queued_code_unlock");
+          if (saved) {
+            state.pendingUnlockCodes = [];
           }
-        });
-        state.unlockedSubjects = Array.from(expandedCodes);
+        }
+
+        const { data: purchases, error: purchasesError } = await supabaseClient
+          .from("user_purchases")
+          .select("item_id")
+          .eq("user_id", currentUser.id);
+
+        if (purchasesError) {
+          console.error("Error loading purchases:", purchasesError);
+        } else if (purchases && purchases.length) {
+          const expandedCodes = new Set(state.unlockedSubjects);
+          expandPurchaseCodes(purchases.map(row => row.item_id), expandedCodes);
+          state.unlockedSubjects = Array.from(expandedCodes);
+        }
+
+        const { data: progress, error: progressError } = await supabaseClient
+          .from("user_progress")
+          .select("card_key, status")
+          .eq("user_id", currentUser.id);
+
+        if (progressError) {
+          console.error("Error loading progress:", progressError);
+        } else if (progress && progress.length) {
+          progress.forEach(row => {
+            if (row.status === "mastered" || !row.status) {
+              state.ratings[row.card_key] = "mastered";
+            }
+          });
+        }
+
+        persistState();
+        renderDirectory();
+      } finally {
+        isSyncingSupabase = false;
       }
-
-      const { data: progress, error: progressError } = await supabaseClient
-        .from("user_progress")
-        .select("card_key, status")
-        .eq("user_id", currentUser.id);
-
-      if (progressError) {
-        console.error("Error loading progress:", progressError);
-      }
-
-      if (progress && progress.length) {
-        progress.forEach(row => {
-          if (row.status === "mastered" || !row.status) {
-            state.ratings[row.card_key] = "mastered";
-          }
-        });
-      }
-
-      persistState(false);
-      renderDirectory();
     }
 
     async function saveMasteredToSupabase(cardKey, status) {
@@ -532,15 +550,30 @@ All-in-One ₹999
     }
 
     async function saveUnlockToSupabase(subjectCodes, amountInr = 0, paymentRef = "code_unlock") {
-      if (!currentUser) return;
-      const rows = subjectCodes.map(code => ({
+      if (!currentUser || !Array.isArray(subjectCodes) || subjectCodes.length === 0) {
+        return false;
+      }
+
+      const expanded = new Set();
+      expandPurchaseCodes(subjectCodes, expanded);
+      const uniqueCodes = Array.from(expanded);
+      if (!uniqueCodes.length) return false;
+
+      const rows = uniqueCodes.map(code => ({
         user_id: currentUser.id,
         item_id: code
       }));
+
       const { error } = await supabaseClient
         .from("user_purchases")
         .upsert(rows, { onConflict: "user_id,item_id" });
-      if (error) console.error("Error saving unlock:", error);
+
+      if (error) {
+        console.error("Error saving unlock:", error);
+        showToast("Could not sync unlock to cloud: " + error.message);
+        return false;
+      }
+      return true;
     }
 
     // =========================================================================
@@ -3577,31 +3610,43 @@ All-in-One ₹999
     }
 
     function startPaymentGateway() {
-      const url = CASHFREE_LINKS[currentCheckoutKey];
-      if (url && url.startsWith("http")) {
+      const url = (CASHFREE_LINKS[currentCheckoutKey] || "").trim();
+      if (url && url.startsWith("https://")) {
         window.open(url, "_blank", "noopener,noreferrer");
         showToast("Opening Cashfree checkout...");
       } else {
-        showToast("Payment link will open here once configured in CASHFREE_LINKS.");
+        showToast("Add this pack's Cashfree link in CASHFREE_LINKS first.");
       }
     }
 
-    function applyUnlockCode() {
-      const code = document.getElementById("codeInput").value.trim();
+    async function applyUnlockCode() {
+      const codeInput = document.getElementById("codeInput");
+      const code = (codeInput ? codeInput.value : "").trim();
       if (code !== MASTER_UNLOCK_CODE) {
         showToast("Invalid access key.");
         return;
       }
-      ALL_SUBJECT_IDS.forEach(s => {
-        if (!state.unlockedSubjects.includes(s)) {
-          state.unlockedSubjects.push(s);
-        }
-      });
+
+      const codeSet = new Set(state.unlockedSubjects);
+      expandPurchaseCodes(ALL_SUBJECT_IDS, codeSet);
+      state.unlockedSubjects = Array.from(codeSet);
+
+      if (currentUser) {
+        await saveUnlockToSupabase([...ALL_SUBJECT_IDS], 0, "master_key");
+      } else {
+        const pending = new Set(state.pendingUnlockCodes || []);
+        ALL_SUBJECT_IDS.forEach(id => pending.add(id));
+        state.pendingUnlockCodes = Array.from(pending);
+      }
+
       persistState();
-      saveUnlockToSupabase([...ALL_SUBJECT_IDS], 0, "master_key");
       renderDirectory();
       closeCheckoutModal();
-      showToast("All subjects & chapters unlocked!");
+      showToast(
+        currentUser
+          ? "All subjects unlocked & synced to Supabase!"
+          : "All subjects unlocked! Sign in with Google to sync to cloud."
+      );
     }
 
     // =========================================================================
@@ -3656,12 +3701,13 @@ All-in-One ₹999
     updateHeaderMastered();
     renderDirectory();
 
-    supabaseClient.auth.onAuthStateChange((_event, session) => {
+    supabaseClient.auth.onAuthStateChange((event, session) => {
       currentUser = session?.user || null;
       updateAuthUI();
-      if (currentUser) syncFromSupabase();
+      if (currentUser && (event === "INITIAL_SESSION" || event === "SIGNED_IN" || event === "TOKEN_REFRESHED")) {
+        syncFromSupabase();
+      }
     });
-    syncFromSupabase();
   </script>
 </body>
 </html>
